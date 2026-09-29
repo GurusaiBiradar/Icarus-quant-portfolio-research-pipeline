@@ -4,6 +4,7 @@ Tests for src/universe.py
 All tests use synthetic data — no network calls, no yfinance dependency.
 """
 
+import io
 import urllib.request
 
 import pandas as pd
@@ -13,8 +14,17 @@ from src.universe import (
     _FALLBACK_TICKERS,
     UniverseConfig,
     apply_universe_filters,
+    get_sp500_constituents,
     get_sp500_tickers,
 )
+
+# Minimal stand-in for the Wikipedia constituents table (rows deliberately unsorted)
+_WIKI_HTML = b"""<table>
+<tr><th>Symbol</th><th>Security</th><th>GICS Sector</th><th>CIK</th></tr>
+<tr><td>MMM</td><td>3M</td><td>Industrials</td><td>66740</td></tr>
+<tr><td>BRK.B</td><td>Berkshire Hathaway</td><td>Financials</td><td>1067983</td></tr>
+<tr><td>AAPL</td><td>Apple Inc.</td><td>Information Technology</td><td>320193</td></tr>
+</table>"""
 
 
 def _make_price_long(
@@ -111,3 +121,33 @@ class TestGetSp500Tickers:
         with pytest.warns(UserWarning, match="falling back"):
             tickers = get_sp500_tickers()
         assert tickers == sorted(_FALLBACK_TICKERS)
+
+
+class TestGetSp500Constituents:
+    @pytest.fixture
+    def scraped(self, monkeypatch) -> pd.DataFrame:
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(_WIKI_HTML))
+        return get_sp500_constituents()
+
+    def test_columns(self, scraped):
+        assert list(scraped.columns) == ["ticker", "name", "sector"]
+
+    def test_sorted_by_ticker(self, scraped):
+        assert list(scraped["ticker"]) == ["AAPL", "BRK-B", "MMM"]
+
+    def test_dots_become_hyphens_for_yfinance(self, scraped):
+        assert "BRK-B" in set(scraped["ticker"])
+
+    def test_names_and_sectors_kept(self, scraped):
+        row = scraped.set_index("ticker").loc["MMM"]
+        assert (row["name"], row["sector"]) == ("3M", "Industrials")
+
+    def test_fallback_has_unknown_names(self, monkeypatch):
+        def _offline(*args, **kwargs):
+            raise OSError("network unreachable")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _offline)
+        with pytest.warns(UserWarning):
+            fallback = get_sp500_constituents()
+        assert fallback["name"].isna().all()
+        assert len(fallback) == len(_FALLBACK_TICKERS)

@@ -40,29 +40,37 @@ class UniverseConfig:
     lookback_window: int = 1260                # ~5 years downloaded, filters on 3
 
 
-def get_sp500_tickers() -> list[str]:
+def get_sp500_constituents() -> pd.DataFrame:
     """
-    Scrape current S&P 500 tickers from Wikipedia. Falls back to hardcoded list.
+    Scrape the current S&P 500 list from Wikipedia: ticker, company name, sector.
 
-    Returned sorted, so seeded sampling downstream is reproducible regardless
-    of the row order on the Wikipedia page. The fallback warns loudly: it is
+    Returned sorted by ticker, so seeded sampling downstream is reproducible
+    regardless of the row order on the Wikipedia page. On failure it falls back
+    to a hardcoded list (name and sector unknown) and warns loudly: those are
     30 hand-picked mega-caps, a far more biased universe than a random sample.
     """
     try:
         req = urllib.request.Request(_SP500_URL, headers={"User-Agent": _USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as resp:
             html = resp.read().decode("utf-8")
-        tables = pd.read_html(StringIO(html))
-        tickers = tables[0]["Symbol"].tolist()
+        table = pd.read_html(StringIO(html))[0]
+        table = table.rename(columns={"Symbol": "ticker", "Security": "name",
+                                      "GICS Sector": "sector"})[["ticker", "name", "sector"]]
         # yfinance uses hyphens; Wikipedia uses dots (e.g. BRK.B → BRK-B)
-        return sorted(t.replace(".", "-") for t in tickers)
+        table["ticker"] = table["ticker"].str.replace(".", "-", regex=False)
     except Exception as exc:
         warnings.warn(
             f"S&P 500 scrape failed ({exc!r}); falling back to "
             f"{len(_FALLBACK_TICKERS)} hardcoded mega-caps. Results will be biased.",
             stacklevel=2,
         )
-        return sorted(_FALLBACK_TICKERS)
+        table = pd.DataFrame({"ticker": _FALLBACK_TICKERS, "name": pd.NA, "sector": pd.NA})
+    return table.sort_values("ticker").reset_index(drop=True)
+
+
+def get_sp500_tickers() -> list[str]:
+    """Current S&P 500 tickers, sorted. See get_sp500_constituents()."""
+    return get_sp500_constituents()["ticker"].tolist()
 
 
 def fetch_price_history(tickers: list[str], period: str = "5y") -> pd.DataFrame:
@@ -148,12 +156,13 @@ def build_universe(
     Returns:
         universe_tickers: final sampled list of passing tickers
         price_long: long-format price/volume DataFrame for universe tickers
-        filter_report: per-ticker filter stats
+        filter_report: per-candidate company name, sector and filter stats
     """
     if config is None:
         config = UniverseConfig()
 
-    all_tickers = get_sp500_tickers()
+    constituents = get_sp500_constituents()
+    all_tickers = constituents["ticker"].tolist()
 
     # Sample a larger pool to account for filter drop-off
     random.seed(seed)
@@ -161,6 +170,7 @@ def build_universe(
 
     price_long = fetch_price_history(pool, period=period)
     passing_tickers, filter_report = apply_universe_filters(price_long, config)
+    filter_report = constituents.merge(filter_report, on="ticker", how="inner")
 
     # Sample down to n_sample from passing tickers
     random.seed(seed)

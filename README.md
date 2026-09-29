@@ -10,7 +10,7 @@
 
 | | |
 |---|---|
-| **Universe** | 50 randomly sampled S&P 500 stocks, 5 years of daily prices (Sep 2021 – Sep 2026) |
+| **Universe** | 50 randomly sampled S&P 500 stocks across 10 sectors, 5 years of daily prices (Sep 2021 – Sep 2026) |
 | **Signals** | 12-1 month momentum and 1-month reversal |
 | **Models** | Rank-average baseline vs an XGBoost challenger |
 | **Portfolio** | Ledoit-Wolf risk model → long-only mean-variance optimizer, at most 10% per stock |

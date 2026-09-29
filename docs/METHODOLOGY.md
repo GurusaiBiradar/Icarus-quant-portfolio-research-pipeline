@@ -37,7 +37,7 @@ This document explains exactly what each stage of Icarus computes, why, and how 
    | Trading days of history | ≥ 756 (~3 years) | enough history for the 12-month signal plus training |
 
    148 of 150 pass; SOLV (630 days) and VLTO (749 days) fail on history.
-4. Randomly sample 50 of the survivors (seed 42).
+4. Randomly sample 50 of the survivors (seed 42). They span 10 of the 11 GICS sectors; no Energy stock happened to be drawn. The company names and sectors come from the same Wikipedia table and are saved in [`results/universe.csv`](../results/universe.csv).
 
 One selected stock, KVUE, only started trading in May 2023. The pipeline handles this explicitly: a stock has no score, and so cannot be held, until every one of its signals is observable.
 
