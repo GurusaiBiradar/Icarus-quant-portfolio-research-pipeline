@@ -180,6 +180,31 @@ class TestRunBacktestDates:
         idx    = result["portfolio_returns"].index
         assert list(idx) == sorted(idx)
 
+    @pytest.mark.parametrize("model_cls", [RankAverageModel, XGBoostAlphaModel])
+    def test_future_prices_cannot_change_past_decisions(self, model_cls):
+        """
+        The look-ahead audit: scramble every price after a cutoff date and
+        rerun. If any stage peeked at the future, weights on or before the
+        cutoff — and returns for periods that closed by then — would change.
+        """
+        close    = _make_close()
+        original = run_backtest(close, model_cls())
+        cutoff   = original["weights"].index[len(original["weights"]) // 2]
+
+        rng       = np.random.default_rng(99)
+        scrambled = close.copy()
+        future    = scrambled.index > cutoff
+        scrambled.loc[future] *= rng.uniform(0.5, 1.5, size=scrambled.loc[future].shape)
+        rerun = run_backtest(scrambled, model_cls())
+
+        pd.testing.assert_frame_equal(
+            original["weights"].loc[:cutoff], rerun["weights"].loc[:cutoff]
+        )
+        closed = original["portfolio_returns"].index < cutoff   # t_next ≤ cutoff
+        pd.testing.assert_series_equal(
+            original["portfolio_returns"][closed], rerun["portfolio_returns"][closed]
+        )
+
 
 # ---------------------------------------------------------------------------
 # run_backtest — edge cases

@@ -79,15 +79,17 @@ flowchart LR
 | Evaluation | [`evaluation.py`](src/evaluation.py) | Sharpe and its standard error, drawdown, IC, t-statistics |
 | Dashboard | [`app.py`](app.py) | Streamlit app over the precomputed results |
 
+**The maths behind every stage, a look-ahead audit and a deeper reading of the results are in [docs/METHODOLOGY.md](docs/METHODOLOGY.md).**
+
 ---
 
 ## Design decisions
 
-**No look-ahead bias, by construction.** Signals at date T use calendar-exact lookbacks (`DateOffset` + `asof()`), which return nothing until enough history exists instead of quietly reading the wrong row the way `shift(21)` can. Models train only on months whose outcome was already known at T, in date order, never shuffled. The covariance matrix at T sees returns up to T only.
+**No look-ahead bias, by construction.** Signals at date T use calendar-exact lookbacks (`DateOffset` + `asof()`), which return nothing until enough history exists instead of quietly reading the wrong row the way `shift(21)` can. Models train only on months whose outcome was already known at T, in date order, never shuffled. The covariance matrix at T sees returns up to T only. An end-to-end test scrambles every price after a cutoff date and checks that no earlier decision changes; it was verified to catch a deliberately injected leak.
 
 **Reversal instead of P/E.** yfinance only provides *today's* P/E. Using it in a backtest would copy current valuations into every past month and leak the future. Reversal is built from the same price history as momentum, so it is automatically point-in-time.
 
-**Ledoit-Wolf shrinkage.** A sample covariance matrix for 50 stocks is noisy enough to make an optimizer chase estimation error. Shrinking it towards a structured target, with an analytically optimal intensity, keeps it stable and guarantees the positive semi-definite matrix the solver needs.
+**Ledoit-Wolf shrinkage.** Optimizers amplify errors in the covariance matrix. Ledoit-Wolf shrinks the sample estimate towards a structured target by an analytically optimal amount and always returns the positive semi-definite matrix the solver needs. I measured what it does here: with 49 stocks and 270 to 1,250 days of returns, the optimal shrinkage is only 2–3%, so it is a safe default rather than a rescue. It would matter far more with a larger universe or a shorter window.
 
 **One scale for every model.** The rank-average model outputs percentile ranks (0 to 1); XGBoost outputs predicted returns (around ±0.01). Fed straight into the optimizer, the ranks overwhelmed the risk term and every portfolio became "top 10 stocks at the cap". Converting any model's scores to expected returns with Grinold & Kahn's **α = IC × σ × z** makes the risk model matter and makes the two models directly comparable.
 
@@ -103,7 +105,7 @@ flowchart LR
 
 - **Survivorship bias.** The universe is today's S&P 500 applied to past prices. Companies that were removed or went bankrupt are missing, which flatters returns.
 - **Short sample.** 47 monthly periods give wide confidence intervals: every Sharpe above is ±0.5.
-- **No transaction costs.** Turnover averages about 65% a month, so real trading costs would eat into the +2.6% a year edge.
+- **No transaction costs.** Turnover averages about 65% a month. At just 10 bp per trade that would cost roughly 1.6% a year, more than half of the +2.6% edge.
 - **Execution is out of scope.** Trades fill at month-end closing prices with no market impact. That is deliberate: the project targets research, not trading infrastructure.
 - **Simple conventions.** A constant 2% annual risk-free rate; Sharpe is computed from monthly returns and annualized by √12. The training window only expands (no rolling window) and model hyperparameters are fixed.
 

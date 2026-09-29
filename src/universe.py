@@ -1,7 +1,7 @@
 """
-Stage 1 — Universe construction.
+Universe construction.
 
-Scrapes ~50 S&P 500 tickers from Wikipedia, downloads price history via
+Scrapes the S&P 500 list from Wikipedia, downloads price history via
 yfinance, and applies three liquidity/history filters to produce a clean
 investment universe.
 

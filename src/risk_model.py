@@ -1,13 +1,16 @@
 """
-Stage 4 — Risk model: Ledoit-Wolf shrinkage covariance estimator.
+Risk model: Ledoit-Wolf shrinkage covariance estimator.
 
 Why Ledoit-Wolf (not sample covariance):
-  The sample covariance matrix is notoriously noisy when n_assets is close
-  to n_observations — with ~50 stocks and ~750 daily observations the
-  condition number can be in the thousands, making the optimizer unstable.
+  The sample covariance matrix gets noisy — and optimizers exploit that
+  noise — as the number of assets approaches the number of observations.
   Ledoit-Wolf shrinks the sample covariance toward a scaled identity matrix
   using an analytically optimal shrinkage coefficient, reducing estimation
-  error while guaranteeing a PSD result.
+  error while guaranteeing a PSD result. It is a safe default: the estimator
+  chooses how much to shrink. Measured in this backtest (49 stocks, 274 →
+  1,254 daily observations) the optimal shrinkage is small, 2–3%, and the
+  condition number drops from ~400 to ~270 at the first rebalance; it would
+  matter far more with more stocks or a shorter window.
 
 Frequency convention:
   We estimate on daily log returns (more observations → lower estimation

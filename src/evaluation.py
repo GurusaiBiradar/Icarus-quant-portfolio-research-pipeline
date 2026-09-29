@@ -1,5 +1,5 @@
 """
-Stage 7 — Evaluation: Sharpe ratio, max drawdown, IC.
+Evaluation: Sharpe ratio and its standard error, drawdown, IC, t-statistics.
 
 All metrics are hand-rolled from first principles to demonstrate understanding
 of the underlying math — no pyfolio, no empyrical.
@@ -10,6 +10,7 @@ Conventions (stated explicitly for interview clarity):
     Rationale: simple, defensible approximation for a multi-year backtest.
   - Sharpe annualization: excess_monthly_sharpe × √12.
     Using √12 (not √252) because our return series is monthly.
+  - Drawdown: the starting capital counts as the first peak.
   - IC: Spearman rank correlation between predicted alpha scores and
     realized forward returns, computed cross-sectionally at each rebalance
     date.  Spearman is used because scores are ranks, not cardinal forecasts.
@@ -72,10 +73,12 @@ def drawdown_series(returns: pd.Series) -> pd.Series:
 
     drawdown(t) = (cumulative_value(t) − cumulative_peak(t)) / cumulative_peak(t)
 
-    0.0 at a new high, negative below it (e.g. −0.25 = 25% under the peak).
+    The starting capital (1.0) counts as the first peak, so a loss in the
+    very first period is a drawdown. 0.0 at a new high, negative below it
+    (e.g. −0.25 = 25% under the peak).
     """
     cum  = (1 + returns).cumprod()
-    peak = cum.cummax()
+    peak = cum.cummax().clip(lower=1.0)
     return (cum - peak) / peak
 
 

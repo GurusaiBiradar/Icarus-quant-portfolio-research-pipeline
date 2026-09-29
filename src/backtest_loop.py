@@ -1,8 +1,8 @@
 """
-Stage 6 — Backtest loop: monthly expanding-window rebalancing.
+Backtest loop: monthly expanding-window rebalancing.
 
-Ties together factors (Stage 2), alpha model (Stage 3), risk model (Stage 4),
-and optimizer (Stage 5) into a chronologically valid backtest:
+Ties together factors, alpha model, risk model and optimizer into a
+chronologically valid backtest:
 
   For each rebalance date T after the burn-in period:
     1. Slice all data to [start, T] — expanding window, no future leakage.

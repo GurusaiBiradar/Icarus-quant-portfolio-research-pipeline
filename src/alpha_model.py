@@ -1,5 +1,5 @@
 """
-Stage 3 — Alpha model: rank-average baseline + XGBoost.
+Alpha model: rank-average baseline + XGBoost.
 
 AlphaModel protocol
 -------------------

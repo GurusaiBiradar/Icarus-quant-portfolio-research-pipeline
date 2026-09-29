@@ -170,13 +170,17 @@ class TestMaxDrawdown:
         assert max_drawdown(pd.Series([0.05])) == pytest.approx(0.0, abs=1e-10)
 
     def test_single_negative_return(self):
-        """Single negative return: cum < peak from the start → drawdown."""
-        returns = pd.Series([-0.10])
-        # cum = [0.90], peak = [0.90] (peak = cummax of cum = cum itself)
-        # Actually for first period: cum[0] = 0.90, peak[0] = cummax = 0.90 → dd = 0
-        # This is correct: you can't have a drawdown relative to a prior peak
-        # if there is no prior peak.
-        assert max_drawdown(returns) == pytest.approx(0.0, abs=1e-10)
+        """The starting capital is the first peak: 1.00 → 0.90 is a 10% drawdown."""
+        assert max_drawdown(pd.Series([-0.10])) == pytest.approx(-0.10, rel=1e-9)
+
+    def test_first_period_loss_then_new_high(self):
+        """
+        returns = [−20%, +50%]
+        cum     = [0.80, 1.20]
+        peak    = [1.00, 1.20]   (starting capital counts as a peak)
+        dd      = [−0.20, 0]
+        """
+        assert max_drawdown(pd.Series([-0.20, 0.50])) == pytest.approx(-0.20, rel=1e-9)
 
 
 # ---------------------------------------------------------------------------

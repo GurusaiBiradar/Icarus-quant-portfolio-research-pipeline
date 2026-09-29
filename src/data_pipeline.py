@@ -1,5 +1,5 @@
 """
-Stage 1 — Data pipeline.
+Data pipeline.
 
 Cleans the raw long-format price DataFrame produced by universe.py, persists
 it to Parquet, and provides wide-panel pivots (date × ticker) used by the

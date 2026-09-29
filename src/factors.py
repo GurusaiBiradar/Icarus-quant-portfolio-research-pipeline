@@ -1,5 +1,5 @@
 """
-Stage 2 — Alpha signals: momentum and short-term reversal.
+Alpha signals: momentum and short-term reversal.
 
 Both factors operate on a daily close panel (date × ticker) and use
 pd.DateOffset + Series.asof() for all lookbacks — never positional shift.

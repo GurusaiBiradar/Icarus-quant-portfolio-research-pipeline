@@ -1,5 +1,5 @@
 """
-Stage 5 — Portfolio optimizer: mean-variance with cvxpy.
+Portfolio optimizer: mean-variance with cvxpy.
 
 Solves a quadratic program to find the maximum mean-variance portfolio:
 
@@ -9,7 +9,7 @@ Solves a quadratic program to find the maximum mean-variance portfolio:
       w ≥ 0               (long-only, no shorting)
       w ≤ max_weight      (concentration cap, default 10%)
 
-μ is the cross-sectional alpha score vector from the alpha model.
+μ is the vector of monthly expected returns (alpha_model.scores_to_alpha()).
 Σ is the Ledoit-Wolf monthly covariance matrix from the risk model.
 
 Why cvxpy:
@@ -39,13 +39,13 @@ def optimize(
     Mean-variance portfolio optimization.
 
     Args:
-        mu:            Alpha score vector, Series(ticker → score).
+        mu:            Expected monthly returns, Series(ticker → alpha).
                        Tickers with NaN are excluded and receive weight 0.
         cov:           Monthly covariance matrix (ticker × ticker), must be PSD.
                        Must contain all non-NaN tickers from mu.index.
-        risk_aversion: Return / risk trade-off parameter.  Higher values tilt
-                       weights more aggressively toward high-score stocks;
-                       lower values produce more diversified weights.
+        risk_aversion: Return / risk trade-off (λ). Higher values penalize
+                       variance more, giving lower-risk, more diversified
+                       weights; lower values chase the highest alphas.
         max_weight:    Upper bound on any single stock's weight (default 0.10).
                        Constraint is feasible when n_valid × max_weight ≥ 1.
 
