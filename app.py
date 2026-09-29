@@ -1,18 +1,21 @@
 """
-Streamlit dashboard for the Icarus quant portfolio research pipeline.
+Icarus — Streamlit dashboard.
 
-Reads precomputed Parquet files from results/ — no live API calls, no model
-training.  Run `python run_pipeline.py` first to generate the data files.
+Reads only the precomputed files in results/ (written by run_pipeline.py):
+no live API calls and no model training, so the app loads instantly and can't
+break mid-demo. Every metric is computed on the fly with the hand-rolled
+functions in src/evaluation.py.
 
 Launch:
-    conda activate icarus
     streamlit run app.py
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -20,206 +23,526 @@ from src.evaluation import (
     RISK_FREE_ANNUAL,
     annualized_return,
     annualized_volatility,
-    cumulative_returns,
+    drawdown_series,
     ic_ir,
     max_drawdown,
     mean_ic,
     sharpe_ratio,
+    sharpe_standard_error,
+    t_stat,
 )
 
-DATA_DIR = Path(__file__).parent / "results"
+RESULTS_DIR = Path(__file__).parent / "results"
+REPO_URL = "https://github.com/GurusaiBiradar/Icarus-Quant-Portfolio-Research-Pipeline"
+
+# Each portfolio keeps one label and one colour everywhere in the app.
+# Blue and orange are the first two slots of a colour-blind-validated
+# categorical palette; the benchmark is a neutral grey reference line.
+PORTFOLIOS: dict[str, dict[str, str]] = {
+    "rank": {"name": "Rank-Average", "short": "Rank-Avg", "color": "#2a78d6"},
+    "xgb":  {"name": "XGBoost",      "short": "XGBoost",  "color": "#eb6834"},
+    "ew":   {"name": "Equal-weight (1/N)", "short": "1/N", "color": "#898781"},
+}
+MODELS = ["rank", "xgb"]   # the two alpha models; the benchmark has no signal
+MODEL_ROLE = {"rank": "retained", "xgb": "rejected"}
+
+SURFACE       = "#fcfcfb"
+INK_SECONDARY = "#52514e"
+INK_MUTED     = "#898781"
+SEQ_LOW, SEQ_HIGH = "#cde2fb", "#0d366b"   # one-hue blue ramp for magnitudes
+
 
 # ---------------------------------------------------------------------------
-# Page config
+# Data
 # ---------------------------------------------------------------------------
 
-st.set_page_config(
-    page_title="Icarus — Quant Research Pipeline",
-    page_icon="📈",
-    layout="wide",
-)
+@st.cache_data
+def load_results() -> dict | None:
+    """Load every precomputed output, or None if the pipeline hasn't run."""
+    if not (RESULTS_DIR / "portfolio_returns_rank.parquet").exists():
+        return None
 
-st.title("Icarus — Quant Portfolio Research Pipeline")
-st.caption(
-    f"Monthly rebalance  ·  Ledoit-Wolf risk model  ·  "
-    f"12-1 momentum + 1-month reversal  ·  "
-    f"Risk-free rate {RISK_FREE_ANNUAL:.0%} p.a.  ·  Sharpe annualised ×√12"
-)
+    def returns(code: str) -> pd.Series:
+        path = RESULTS_DIR / f"portfolio_returns_{code}.parquet"
+        return pd.read_parquet(path)["portfolio_return"]
+
+    return {
+        "returns":  {code: returns(code) for code in PORTFOLIOS},
+        "weights":  {m: pd.read_parquet(RESULTS_DIR / f"backtest_weights_{m}.parquet")
+                     for m in MODELS},
+        "ic":       {m: pd.read_parquet(RESULTS_DIR / f"ic_{m}.parquet")["ic"] for m in MODELS},
+        "universe": pd.read_csv(RESULTS_DIR / "universe.csv"),
+    }
+
+
+def portfolio_stats(returns: pd.Series, benchmark: pd.Series) -> dict[str, float]:
+    """Headline statistics for one portfolio, plus its record against 1/N."""
+    active = returns - benchmark
+    return {
+        "sharpe":    sharpe_ratio(returns),
+        "sharpe_se": sharpe_standard_error(returns),
+        "cagr":      annualized_return(returns),
+        "vol":       annualized_volatility(returns),
+        "mdd":       max_drawdown(returns),
+        "best":      returns.max(),
+        "worst":     returns.min(),
+        "positive":  (returns > 0).mean(),
+        "excess":    active.mean() * 12,
+        "excess_t":  t_stat(active),
+        "beat":      int((active > 0).sum()),
+    }
+
+
+def on_rebalance_dates(values: pd.Series, dates: pd.DatetimeIndex, start: float) -> pd.Series:
+    """
+    Re-date a per-period series to the END of each period.
+
+    Returns are stored against the rebalance date that opens each period
+    (dates[:-1]); wealth and drawdown are observed when the period closes
+    (dates[1:]). Prepends *start* at the first rebalance date.
+    """
+    return pd.concat([
+        pd.Series([start], index=dates[:1]),
+        pd.Series(values.to_numpy(), index=dates[1:]),
+    ])
+
 
 # ---------------------------------------------------------------------------
-# Data loading
+# Formatting
 # ---------------------------------------------------------------------------
 
-def _load(filename: str) -> pd.DataFrame | None:
-    path = DATA_DIR / filename
-    return pd.read_parquet(path) if path.exists() else None
+def pct(x: float, digits: int = 1, signed: bool = False) -> str:
+    return f"{x:+.{digits}%}" if signed else f"{x:.{digits}%}"
 
 
-def _load_series(filename: str, col: str) -> pd.Series | None:
-    df = _load(filename)
-    return df[col] if df is not None and col in df.columns else None
+def significance(t: float) -> str:
+    return "significant" if abs(t) >= 2 else "not significant"
 
 
-# Guard: require at least the rank-average results
-if not (DATA_DIR / "portfolio_returns_rank.parquet").exists():
-    st.warning(
-        "⚠️  No precomputed results found in `results/`.  "
-        "Run `python run_pipeline.py` first, then reload this page."
+# ---------------------------------------------------------------------------
+# Charts
+# ---------------------------------------------------------------------------
+
+def _month_axis() -> alt.Axis:
+    """Monthly ordinal axis labelled only at January and July."""
+    return alt.Axis(
+        title=None, labelAngle=0, ticks=False,
+        labelExpr="month(datum.value) % 6 == 0 ? timeFormat(datum.value, '%b %Y') : ''",
     )
+
+
+def line_chart(
+    df: pd.DataFrame,
+    y_title: str,
+    y_format: str,
+    height: int,
+    end_label: Callable[[float], str] | None = None,
+) -> alt.LayerChart:
+    """
+    One line per portfolio with a hover crosshair that reads out every series.
+
+    df:        index = date, columns = portfolio codes (keys of PORTFOLIOS).
+    y_format:  d3 format string for the axis and tooltip, e.g. "$.2f".
+    end_label: if given, formats each line's final value into a direct label
+               at the right-hand end, so identity never relies on colour alone.
+    """
+    codes = list(df.columns)
+    long = df.rename_axis("date").reset_index().melt("date", var_name="code", value_name="value")
+    long["portfolio"] = long["code"].map(lambda c: PORTFOLIOS[c]["name"])
+
+    color = alt.Color(
+        "portfolio:N",
+        scale=alt.Scale(domain=[PORTFOLIOS[c]["name"] for c in codes],
+                        range=[PORTFOLIOS[c]["color"] for c in codes]),
+        legend=alt.Legend(title=None, orient="top", direction="horizontal", labelFontSize=12,
+                          symbolSize=60, columnPadding=10, offset=6),
+    )
+    x = alt.X("date:T", title=None, axis=alt.Axis(format="%b %Y", tickCount=8))
+    y = alt.Y("value:Q", title=y_title, axis=alt.Axis(format=y_format),
+              scale=alt.Scale(zero=False))
+
+    hover = alt.selection_point(fields=["date"], nearest=True, on="pointerover",
+                                empty=False, clear="pointerout")
+    lines = alt.Chart(long).mark_line(strokeWidth=2).encode(x=x, y=y, color=color)
+    dots = (
+        alt.Chart(long)
+        .mark_point(filled=True, size=70, stroke=SURFACE, strokeWidth=2)
+        .encode(x=x, y=y, color=color,
+                opacity=alt.condition(hover, alt.value(1), alt.value(0)))
+    )
+    crosshair = (
+        alt.Chart(df.rename_axis("date").reset_index())
+        .mark_rule(color=INK_MUTED, strokeWidth=1)
+        .encode(
+            x="date:T",
+            opacity=alt.condition(hover, alt.value(0.8), alt.value(0)),
+            tooltip=[alt.Tooltip("date:T", title="Date", format="%d %b %Y")] + [
+                alt.Tooltip(f"{c}:Q", title=PORTFOLIOS[c]["name"], format=y_format)
+                for c in codes
+            ],
+        )
+        .add_params(hover)
+    )
+    layers = [lines, dots, crosshair]
+
+    if end_label is not None:
+        last = long[long["date"] == long["date"].max()].copy()
+        last["label"] = [f"{PORTFOLIOS[c]['short']}  {end_label(v)}"
+                         for c, v in zip(last["code"], last["value"])]
+        layers.append(
+            alt.Chart(last).mark_text(align="left", dx=8, fontSize=12, color=INK_SECONDARY)
+            .encode(x="date:T", y="value:Q", text="label:N")
+        )
+
+    right_pad = 110 if end_label is not None else 10
+    return alt.layer(*layers).properties(height=height, padding={"right": right_pad})
+
+
+def monthly_bars(series: pd.Series, color: str, y_title: str, y_format: str) -> alt.LayerChart:
+    """
+    One bar per month, rounded at the data end, on a zero baseline. Positive
+    and negative bars are separate layers so each rounds the end away from
+    zero. (The mean is stated in the text above the chart: at ≈ 0 a mean line
+    would sit on top of the baseline.)
+    """
+    df = series.rename("value").rename_axis("date").reset_index()
+    x = alt.X("yearmonth(date):O", axis=_month_axis(), scale=alt.Scale(paddingInner=0.2))
+    y = alt.Y("value:Q", title=y_title, axis=alt.Axis(format=y_format))
+    tooltip = [alt.Tooltip("yearmonth(date):T", title="Month", format="%b %Y"),
+               alt.Tooltip("value:Q", title=y_title, format=y_format)]
+    base = alt.Chart(df).encode(x=x, y=y, tooltip=tooltip)
+    up = base.transform_filter("datum.value >= 0").mark_bar(
+        color=color, cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+    down = base.transform_filter("datum.value < 0").mark_bar(
+        color=color, cornerRadiusBottomLeft=3, cornerRadiusBottomRight=3)
+    zero = alt.Chart(pd.DataFrame({"y": [0.0]})).mark_rule(color="#c3c2b7").encode(y="y:Q")
+    return alt.layer(up, down, zero).properties(height=280)
+
+
+def holdings_bar(weights: pd.Series, color: str) -> alt.LayerChart:
+    """Horizontal bars of the current portfolio, largest position first."""
+    df = weights[weights > 1e-4].sort_values(ascending=False).rename("weight")
+    df = df.rename_axis("ticker").reset_index()
+    y = alt.Y("ticker:N", sort="-x", title=None, axis=alt.Axis(labelOverlap=False, ticks=False))
+    x = alt.X("weight:Q", title="Portfolio weight", axis=alt.Axis(format=".0%"),
+              scale=alt.Scale(domain=[0, 0.12]))
+    bars = alt.Chart(df).mark_bar(color=color, cornerRadiusEnd=3, height=16).encode(
+        x=x, y=y, tooltip=[alt.Tooltip("ticker:N", title="Stock"),
+                           alt.Tooltip("weight:Q", title="Weight", format=".1%")])
+    labels = alt.Chart(df).mark_text(align="left", dx=4, color=INK_SECONDARY, fontSize=12).encode(
+        x=x, y=y, text=alt.Text("weight:Q", format=".1%"))
+    return alt.layer(bars, labels).properties(height=28 * len(df))
+
+
+def weights_heatmap(weights: pd.DataFrame, top_n: int) -> alt.Chart:
+    """The *top_n* most-held stocks × month; darker = larger weight, blank = not held."""
+    order = weights.mean().sort_values(ascending=False).index[:top_n].tolist()
+    held = weights[order]
+    df = held.rename_axis("date").reset_index().melt("date", var_name="ticker", value_name="weight")
+    df = df[df["weight"] > 0.0005]
+    return (
+        alt.Chart(df)
+        .mark_rect(stroke=SURFACE, strokeWidth=1)
+        .encode(
+            x=alt.X("yearmonth(date):O", axis=_month_axis()),
+            y=alt.Y("ticker:N", sort=order, title=None,
+                    axis=alt.Axis(labelOverlap=False, ticks=False)),
+            color=alt.Color("weight:Q", title="Weight",
+                            scale=alt.Scale(domain=[0, 0.10], range=[SEQ_LOW, SEQ_HIGH]),
+                            legend=alt.Legend(format=".0%", orient="top", gradientLength=180)),
+            tooltip=[alt.Tooltip("ticker:N", title="Stock"),
+                     alt.Tooltip("yearmonth(date):T", title="Month", format="%b %Y"),
+                     alt.Tooltip("weight:Q", title="Weight", format=".1%")],
+        )
+        .properties(height=22 * len(order))
+    )
+
+
+PIPELINE_DOT = """
+digraph {
+  rankdir=LR; bgcolor="transparent"; nodesep=0.25; ranksep=0.35;
+  node [shape=box, style="rounded,filled", fillcolor="#f3f2ef", color="#c3c2b7",
+        fontname="Helvetica", fontsize=11, fontcolor="#0b0b0b", margin="0.15,0.08"];
+  edge [color="#898781", arrowsize=0.6];
+  U [label="Universe\\n50 S&P 500 stocks"];
+  D [label="Clean prices\\n5 years, daily"];
+  subgraph cluster_loop {
+    label="Monthly walk-forward loop  ·  only data up to each rebalance date";
+    fontname="Helvetica"; fontsize=10; fontcolor="#52514e"; color="#c3c2b7"; style="rounded,dashed";
+    F [label="Factors\\nmomentum · reversal"];
+    A [label="Alpha model\\nrank-average │ XGBoost"];
+    R [label="Risk model\\nLedoit-Wolf Σ"];
+    O [label="Optimizer\\nmean-variance QP"];
+  }
+  E [label="Evaluation\\nSharpe · drawdown · IC"];
+  U -> D -> F -> A -> O; D -> R -> O; O -> E;
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Page
+# ---------------------------------------------------------------------------
+
+st.set_page_config(page_title="Icarus · Quant Research Pipeline", page_icon="📈", layout="wide")
+
+data = load_results()
+if data is None:
+    st.warning("No precomputed results found in `results/`. "
+               "Run `python run_pipeline.py` first, then reload this page.")
     st.stop()
 
-port_rank   = _load_series("portfolio_returns_rank.parquet", "portfolio_return")
-port_xgb    = _load_series("portfolio_returns_xgb.parquet",  "portfolio_return")
-w_rank      = _load("backtest_weights_rank.parquet")
-w_xgb       = _load("backtest_weights_xgb.parquet")
-ic_rank_df  = _load("ic_rank.parquet")
-ic_xgb_df   = _load("ic_xgb.parquet")
-ic_rank     = ic_rank_df["ic"] if ic_rank_df is not None else None
-ic_xgb      = ic_xgb_df["ic"]  if ic_xgb_df  is not None else None
+returns   = data["returns"]
+dates     = data["weights"]["rank"].index          # every rebalance date
+n_periods = len(returns["rank"])
+n_stocks  = int(data["universe"]["selected"].sum())
+stats     = {code: portfolio_stats(returns[code], returns["ew"]) for code in PORTFOLIOS}
+growth    = pd.DataFrame({c: on_rebalance_dates((1 + returns[c]).cumprod(), dates, 1.0)
+                          for c in PORTFOLIOS})
+drawdown  = pd.DataFrame({c: on_rebalance_dates(drawdown_series(returns[c]), dates, 0.0)
+                          for c in PORTFOLIOS})
 
-models = {"Rank-Average": port_rank}
-if port_xgb is not None:
-    models["XGBoost"] = port_xgb
+# ── Header ──────────────────────────────────────────────────────────────────
+head, link = st.columns([5, 1], vertical_alignment="bottom")
+with head:
+    st.title("Icarus")
+    st.markdown("##### An end-to-end quantitative equity research pipeline — "
+                "from raw prices to an optimized, walk-forward-tested portfolio.")
+with link:
+    st.link_button("View the code on GitHub", REPO_URL, icon=":material/code:", width="stretch")
 
-# ---------------------------------------------------------------------------
-# Performance summary
-# ---------------------------------------------------------------------------
+st.caption(
+    f"**{n_stocks} S&P 500 stocks** · 12-1 month momentum + 1-month reversal factors · "
+    f"Ledoit-Wolf risk model · mean-variance optimizer · "
+    f"**{n_periods} monthly out-of-sample rebalances** "
+    f"({dates[0]:%b %Y} – {dates[-1]:%b %Y})"
+)
 
-st.subheader("Performance Summary")
+# ── Headline ────────────────────────────────────────────────────────────────
+s, b = stats["rank"], stats["ew"]
+wealth = growth.iloc[-1]
+with st.container(border=True):
+    # "\$" — Streamlit markdown renders text between two bare dollar signs as LaTeX
+    st.markdown(
+        f"**\\$1 invested in the Rank-Average factor strategy grew to \\${wealth['rank']:.2f}, "
+        f"versus \\${wealth['ew']:.2f} for an equal-weight portfolio of the same stocks** — "
+        f"a Sharpe ratio of {s['sharpe']:.2f} vs {b['sharpe']:.2f}, with a "
+        f"{'shallower' if s['mdd'] > b['mdd'] else 'deeper'} worst drawdown."
+    )
+    st.markdown(
+        f"**Honest caveat:** the edge over 1/N is **{significance(s['excess_t'])}** — "
+        f"the strategy beat it in {s['beat']} of {n_periods} months (t = {s['excess_t']:.2f}; "
+        f"about 2 is the usual bar). An XGBoost challenger was tested and rejected. "
+        f"Treat this as a well-built research process, not a proven money-maker."
+    )
 
-cols = st.columns(len(models) * 4)
-for m_i, (label, ret) in enumerate(models.items()):
-    b = m_i * 4
-    sr   = sharpe_ratio(ret)
-    mdd  = max_drawdown(ret)
-    ar   = annualized_return(ret)
-    avol = annualized_volatility(ret)
+tile1, tile2, tile3, tile4 = st.columns(4)
+tile1.metric(
+    "Sharpe ratio", f"{s['sharpe']:.2f}", f"{s['sharpe'] - b['sharpe']:+.2f} vs 1/N", border=True,
+    help=f"Annualized return per unit of risk, over a {RISK_FREE_ANNUAL:.0%} risk-free rate. "
+         f"Standard error ±{s['sharpe_se']:.2f} from {n_periods} monthly returns.",
+)
+tile2.metric(
+    "Annual return", pct(s["cagr"]), f"{(s['cagr'] - b['cagr']) * 100:+.1f} pp vs 1/N",
+    border=True, help="Compound annual growth rate over the out-of-sample period.",
+)
+dd_gap = (s["mdd"] - b["mdd"]) * 100    # > 0: strategy's worst loss was smaller
+tile3.metric(
+    "Worst drawdown", pct(s["mdd"]),
+    f"{dd_gap:.1f} pp shallower than 1/N" if dd_gap >= 0 else f"{dd_gap:.1f} pp deeper than 1/N",
+    border=True, help="Largest peak-to-trough loss. Closer to zero is better.",
+)
+tile4.metric(
+    "Excess return vs 1/N", f"{pct(s['excess'], signed=True)} / yr",
+    f"t = {s['excess_t']:.2f} · {significance(s['excess_t'])}",
+    delta_color="off", delta_arrow="off", border=True,
+    help="Average monthly return above the equal-weight benchmark, annualized. "
+         "The t-statistic tests whether it is distinguishable from zero.",
+)
 
-    with cols[b]:
-        st.metric(f"**{label}** — Sharpe", f"{sr:.2f}")
-    with cols[b + 1]:
-        st.metric("Max Drawdown", f"{mdd:.1%}")
-    with cols[b + 2]:
-        st.metric("Ann. Return", f"{ar:.1%}")
-    with cols[b + 3]:
-        st.metric("Ann. Volatility", f"{avol:.1%}")
+# ── Performance charts ──────────────────────────────────────────────────────
+st.subheader("Growth of $1")
+st.altair_chart(line_chart(growth, "Portfolio value", "$.2f", 360,
+                           end_label=lambda v: f"${v:.2f}"),
+                width="stretch")
+st.markdown("**Drawdown** — how far each portfolio sat below its previous peak")
+st.altair_chart(line_chart(drawdown, "Below peak", ".0%", 180), width="stretch")
 
-# ---------------------------------------------------------------------------
-# Cumulative returns
-# ---------------------------------------------------------------------------
+with st.expander("Full scorecard — all three portfolios"):
+    rows = {
+        "Sharpe ratio (± std. error)": lambda x: f"{x['sharpe']:.2f} ± {x['sharpe_se']:.2f}",
+        "Annual return (CAGR)":        lambda x: pct(x["cagr"]),
+        "Annual volatility":           lambda x: pct(x["vol"]),
+        "Worst drawdown":              lambda x: pct(x["mdd"]),
+        "Best / worst month":          lambda x: f"{pct(x['best'])} / {pct(x['worst'])}",
+        "Months with a gain":          lambda x: pct(x["positive"], 0),
+        "Excess return vs 1/N (ann.)": lambda x: pct(x["excess"], signed=True),
+        "Months beating 1/N":          lambda x: f"{x['beat']} of {n_periods}",
+    }
+    scorecard = pd.DataFrame({
+        PORTFOLIOS[c]["name"]: {label: fmt(stats[c]) for label, fmt in rows.items()}
+        for c in PORTFOLIOS
+    })
+    scorecard.loc[["Excess return vs 1/N (ann.)", "Months beating 1/N"], PORTFOLIOS["ew"]["name"]] = "—"
+    st.dataframe(scorecard, width="stretch")
+    st.caption(f"Monthly returns, {RISK_FREE_ANNUAL:.0%} constant risk-free rate, "
+               "Sharpe annualized ×√12. No transaction costs.")
 
-st.subheader("Cumulative Returns")
+with st.expander("Monthly returns — table view"):
+    table = pd.DataFrame({PORTFOLIOS[c]["name"]: returns[c] for c in PORTFOLIOS})
+    table.index = [f"{d:%b %Y}" for d in table.index]
+    st.dataframe(
+        table, width="stretch",
+        column_config={name: st.column_config.NumberColumn(format="percent")
+                       for name in table.columns},
+    )
 
-cum_df = pd.DataFrame({"Rank-Average": cumulative_returns(port_rank) - 1})
-if port_xgb is not None:
-    cum_df["XGBoost"] = cumulative_returns(port_xgb) - 1
+# ── Model deep dive ─────────────────────────────────────────────────────────
+st.divider()
+st.subheader("Inside the models")
+model = st.segmented_control(
+    "Model", MODELS, default="rank", label_visibility="collapsed",
+    format_func=lambda m: f"{PORTFOLIOS[m]['name']} · {MODEL_ROLE[m]}",
+) or "rank"
+name, color = PORTFOLIOS[model]["name"], PORTFOLIOS[model]["color"]
+m_stats, weights, ic = stats[model], data["weights"][model], data["ic"][model]
 
-st.line_chart(cum_df)
-st.caption("Cumulative simple return (start = 0%)")
+tab_excess, tab_ic, tab_hold = st.tabs(["Monthly excess return", "Signal quality (IC)", "Holdings"])
 
-# ---------------------------------------------------------------------------
-# Portfolio weights over time
-# ---------------------------------------------------------------------------
+with tab_excess:
+    active = returns[model] - returns["ew"]
+    st.markdown(
+        f"Each bar is one month's return of **{name}** minus the equal-weight portfolio. "
+        f"It beat 1/N in **{m_stats['beat']} of {n_periods}** months, by "
+        f"**{pct(active.mean(), 2, signed=True)} a month** on average "
+        f"(t = {m_stats['excess_t']:.2f}, {significance(m_stats['excess_t'])})."
+    )
+    st.altair_chart(
+        monthly_bars(active, color, "Excess return", ".1%"),
+        width="stretch",
+    )
 
-st.subheader("Portfolio Weights Over Time")
-
-tab_rank, tab_xgb = st.tabs(["Rank-Average", "XGBoost"])
-
-def _weights_chart(w: pd.DataFrame | None, label: str) -> None:
-    if w is None:
-        st.info(f"No {label} weights data found.")
-        return
-    # Show only tickers that ever received > 1% weight
-    active = w.columns[(w > 0.01).any()]
-    st.area_chart(w[active])
-    st.caption(f"{len(active)} tickers shown (ever > 1% weight)")
-
-with tab_rank:
-    _weights_chart(w_rank, "Rank-Average")
-with tab_xgb:
-    _weights_chart(w_xgb, "XGBoost")
-
-# ---------------------------------------------------------------------------
-# IC analysis
-# ---------------------------------------------------------------------------
-
-st.subheader("IC Analysis — Alpha Signal Quality")
-
-ic_data   = {k: v for k, v in [("Rank-Average", ic_rank), ("XGBoost", ic_xgb)] if v is not None}
-
-if ic_data:
+with tab_ic:
+    st.markdown(
+        "The **information coefficient (IC)** asks: *did the model rank the stocks in the right "
+        "order?* Each month it is the rank correlation between the model's scores and the "
+        "returns that followed, across all stocks. 0 means no skill; a real equity signal "
+        "typically averages 0.02–0.05."
+    )
     chart_col, table_col = st.columns([2, 1])
-
     with chart_col:
-        st.write("IC per Rebalance Period")
-        ic_chart = pd.DataFrame(ic_data)
-        st.bar_chart(ic_chart)
-
+        st.altair_chart(monthly_bars(ic, color, "IC", ".2f"), width="stretch")
     with table_col:
-        st.write("Summary")
-        rows = {
-            lbl: {
-                "Mean IC": f"{mean_ic(ic):.4f}",
-                "IC IR":   f"{ic_ir(ic):.2f}",
-                "Periods": str(int(ic.notna().sum())),
+        ic_table = pd.DataFrame({
+            PORTFOLIOS[m]["name"]: {
+                "Mean IC": f"{mean_ic(data['ic'][m]):+.3f}",
+                "t-statistic": f"{t_stat(data['ic'][m]):.2f}",
+                "IC IR (ann.)": f"{ic_ir(data['ic'][m]):.2f}",
+                "Months IC > 0": pct((data["ic"][m] > 0).mean(), 0),
             }
-            for lbl, ic in ic_data.items()
-        }
-        st.table(pd.DataFrame(rows).T)
-        st.caption(
-            "IC = Spearman rank correlation between predicted scores and "
-            "realised forward returns.  IC IR = Mean IC / Std IC × √12."
+            for m in MODELS
+        })
+        st.dataframe(ic_table, width="stretch")
+        rank_ic, xgb_ic = mean_ic(data["ic"]["rank"]), mean_ic(data["ic"]["xgb"])
+        st.info(
+            f"**XGBoost {'rejected' if xgb_ic <= rank_ic else 'retained'}.** It was kept only if "
+            f"it beat the simple baseline out of sample. Mean IC {xgb_ic:+.3f} vs {rank_ic:+.3f}, "
+            f"Sharpe {stats['xgb']['sharpe']:.2f} vs {stats['rank']['sharpe']:.2f}: with two "
+            f"factors and {n_stocks} stocks there is too little to learn before overfitting.",
+            icon=":material/science:",
         )
 
-    # XGBoost decision
-    if ic_rank is not None and ic_xgb is not None:
-        xgb_wins = mean_ic(ic_xgb) > mean_ic(ic_rank)
-        msg = (
-            "✅ XGBoost **outperforms** the rank-average baseline on IC — retained."
-            if xgb_wins else
-            "📊 XGBoost does **not** consistently outperform the rank-average baseline — "
-            "baseline retained as the primary model."
+with tab_hold:
+    held      = (weights > 1e-4).sum(axis=1)
+    at_cap    = (weights > 0.0999).sum(axis=1)
+    turnover  = (weights.diff().abs().sum(axis=1) / 2).iloc[1:]
+    h1, h2, h3 = st.columns(3)
+    h1.metric("Stocks held (avg.)", f"{held.mean():.1f}", border=True,
+              help="Positions above 0.01% weight, averaged over all rebalances.")
+    h2.metric("At the 10% cap (avg.)", f"{at_cap.mean():.1f}", border=True,
+              help="The optimizer may not put more than 10% in any one stock.")
+    h3.metric("Monthly turnover (avg.)", pct(turnover.mean(), 0), border=True,
+              help="Share of the portfolio traded each month (one-way). Transaction costs "
+                   "are not modelled, so a real implementation would earn less.")
+
+    now_col, grid_col = st.columns([1, 2])
+    with now_col:
+        st.markdown(f"**Current portfolio** (set {dates[-1]:%d %b %Y})")
+        st.altair_chart(holdings_bar(weights.iloc[-1], color), width="stretch")
+    with grid_col:
+        st.markdown("**Weights over time** — the 25 most-held stocks; darker = larger "
+                    "position, blank = not held")
+        st.altair_chart(weights_heatmap(weights, top_n=25), width="stretch")
+
+# ── Data & method ───────────────────────────────────────────────────────────
+st.divider()
+st.subheader("The data and the method")
+tab_how, tab_universe = st.tabs(["How it works", "Stock universe"])
+
+with tab_how:
+    st.graphviz_chart(PIPELINE_DOT, width="stretch")
+    decisions, safeguards, limits = st.columns(3)
+    with decisions:
+        st.markdown(
+            "**Key design choices**\n"
+            "- **Reversal, not P/E.** yfinance only has *today's* P/E; using it historically "
+            "would leak the future into the past.\n"
+            "- **Ledoit-Wolf shrinkage.** A raw 50-stock covariance is too noisy for an "
+            "optimizer; shrinkage keeps it stable and positive semi-definite.\n"
+            "- **Alpha = IC × volatility × z-score** (Grinold & Kahn) puts every model's "
+            "scores on one expected-return scale before optimizing.\n"
+            "- **XGBoost had to earn its place** by beating the simple baseline out of sample. "
+            "It didn't."
         )
-        st.info(msg)
-else:
-    st.info("No IC data found.  Ensure `run_pipeline.py` completed successfully.")
+    with safeguards:
+        st.markdown(
+            "**No look-ahead bias**\n"
+            "- Factors use calendar-exact lookbacks (`DateOffset` + `asof`), never "
+            "row shifts that drift over missing days.\n"
+            "- Models train only on months *before* each rebalance — chronological, "
+            "never shuffled.\n"
+            "- The risk model at each date sees only returns up to that date.\n"
+            "- Every stage is unit-tested; the full suite has 200+ tests."
+        )
+    with limits:
+        st.markdown(
+            "**Known limitations**\n"
+            "- **Survivorship bias:** today's S&P 500 members, applied to past prices.\n"
+            f"- **Short sample:** {n_periods} months, so every metric is noisy "
+            f"(Sharpe ±{s['sharpe_se']:.2f}).\n"
+            "- **No trading costs:** end-of-month prices, no commissions or market impact.\n"
+            f"- **Constant risk-free rate** of {RISK_FREE_ANNUAL:.0%} a year."
+        )
 
-# ---------------------------------------------------------------------------
-# Methodology & known limitations
-# ---------------------------------------------------------------------------
+with tab_universe:
+    universe = data["universe"]
+    passed   = universe[universe["pass_all"]]
+    chosen   = universe[universe["selected"]]
+    u1, u2, u3 = st.columns(3)
+    u1.metric("Candidates", len(universe), border=True,
+              help="Randomly drawn from the current S&P 500 list on Wikipedia.")
+    u2.metric("Passed filters", len(passed), border=True,
+              help="Average price ≥ \\$5, average daily dollar volume ≥ \\$5M, and at least "
+                   "756 trading days (~3 years) of history.")
+    u3.metric("In the universe", len(chosen), border=True,
+              help="Randomly sampled from the stocks that passed (seed 42, reproducible).")
+    failed = universe.loc[~universe["pass_all"], "ticker"].tolist()
+    if failed:
+        st.caption(f"Filtered out for too little price history: {', '.join(failed)}.")
+    st.dataframe(
+        chosen[["ticker", "avg_price", "avg_dollar_volume", "n_days"]],
+        hide_index=True, width="stretch",
+        column_config={
+            "ticker": st.column_config.TextColumn("Stock"),
+            "avg_price": st.column_config.NumberColumn("Avg. price", format="dollar"),
+            "avg_dollar_volume": st.column_config.NumberColumn(
+                "Avg. daily $ volume", format="compact"),
+            "n_days": st.column_config.NumberColumn("Trading days"),
+        },
+    )
 
-with st.expander("Methodology & Known Limitations"):
-    st.markdown(f"""
-**Factors**
-- 12-1 month momentum with skip-month convention (avoids short-term reversal noise).
-- 1-month short-term reversal.
-- P/E replaced with reversal: `yfinance` provides only *current* P/E, which would
-  introduce future information into a historical backtest.
-
-**Alpha model**
-- Rank-average baseline: averages cross-sectional percentile ranks of both factors.
-- XGBoost: trained on expanding historical data to predict cross-sectional forward
-  returns. Retained only if it consistently out-performs the baseline on IC across
-  multiple out-of-sample periods.
-
-**Risk model**
-- Ledoit-Wolf shrinkage covariance estimated from daily log returns, scaled ×21 to
-  monthly units.  Ledoit-Wolf is used because the sample covariance is unstable with
-  ~50 assets and ~750 observations; Ledoit-Wolf shrinks toward the identity matrix
-  with an analytically optimal coefficient and guarantees a PSD result.
-
-**Optimiser**
-- Mean-variance QP (long-only, max 10% per stock, weights sum to 1) solved via cvxpy.
-
-**Backtest design**
-- Monthly rebalance, expanding window (all data up to each rebalance date used for
-  training and estimation).
-- 13-month burn-in covers the 12-month momentum lookback + 1 safety month.
-
-**Known limitations**
-- **Survivorship bias**: current S&P 500 membership applied to historical prices —
-  stocks delisted or removed from the index during the sample period are absent.
-- Limited out-of-sample periods (~35 over 5 years) → substantial statistical
-  uncertainty around all reported Sharpe ratios and IC estimates.
-- Risk-free rate approximation: constant {RISK_FREE_ANNUAL:.0%} p.a. ({RISK_FREE_ANNUAL/12:.4f}/month).
-""")
+st.divider()
+st.caption(
+    f"Built by Gurusai Biradar · [Source code]({REPO_URL}) · All figures are precomputed by "
+    "`run_pipeline.py`; this page makes no live data calls."
+)

@@ -48,21 +48,60 @@ def sharpe_ratio(
     return float(excess.mean() / std * np.sqrt(12))
 
 
+def sharpe_standard_error(
+    returns: pd.Series,
+    risk_free_annual: float = RISK_FREE_ANNUAL,
+) -> float:
+    """
+    Standard error of the annualized Sharpe ratio (Lo, 2002, iid returns).
+
+    For a per-period Sharpe SR estimated from n returns:
+        SE(SR) ≈ √((1 + SR² / 2) / n)
+    annualized by the same √12 as the Sharpe itself.
+
+    With n = 47 monthly returns this is ≈ 0.5 — a reported Sharpe of 1.2 is
+    really "somewhere between ~0.2 and ~2.2" at 95% confidence.
+    """
+    sr_monthly = sharpe_ratio(returns, risk_free_annual) / np.sqrt(12)
+    return float(np.sqrt((1 + sr_monthly ** 2 / 2) / len(returns)) * np.sqrt(12))
+
+
+def drawdown_series(returns: pd.Series) -> pd.Series:
+    """
+    Drawdown at each date of a monthly return series.
+
+    drawdown(t) = (cumulative_value(t) − cumulative_peak(t)) / cumulative_peak(t)
+
+    0.0 at a new high, negative below it (e.g. −0.25 = 25% under the peak).
+    """
+    cum  = (1 + returns).cumprod()
+    peak = cum.cummax()
+    return (cum - peak) / peak
+
+
 def max_drawdown(returns: pd.Series) -> float:
     """
     Maximum peak-to-trough drawdown of a monthly return series.
 
-    At each date t:
-        drawdown(t) = (cumulative_peak(t) − cumulative_value(t))
-                      / cumulative_peak(t)
-
-    Returns the most negative drawdown value (e.g. −0.25 for a 25% drawdown).
-    Returns 0.0 if the series never falls below its running peak.
+    Returns the most negative value of drawdown_series() (e.g. −0.25 for a
+    25% drawdown). Returns 0.0 if the series never falls below its running peak.
     """
-    cum   = (1 + returns).cumprod()
-    peak  = cum.cummax()
-    dd    = (cum - peak) / peak
-    return float(dd.min())
+    return float(drawdown_series(returns).min())
+
+
+def t_stat(values: pd.Series) -> float:
+    """
+    One-sample t-statistic for "the true mean is zero": mean / (std / √n).
+
+    Used for mean IC (is the signal real?) and for monthly active return
+    versus a benchmark (does the strategy really beat it?). |t| ≳ 2 is the
+    usual bar for significance at 5%. NaN values are ignored.
+    """
+    x = values.dropna()
+    std = x.std()
+    if len(x) < 2 or not std > 1e-12:   # constant input: floating-point std ≈ 1e-18, not 0
+        return float("nan")
+    return float(x.mean() / (std / np.sqrt(len(x))))
 
 
 def cumulative_returns(returns: pd.Series) -> pd.Series:
@@ -210,7 +249,7 @@ def summarize(
     """
     Compute all evaluation metrics and return as a flat dict.
 
-    IC metrics (mean_ic, ic_ir) are included only when both
+    IC metrics (mean_ic, ic_t_stat, ic_ir) are included only when both
     predicted_scores and realized_returns are provided.
 
     Args:
@@ -224,6 +263,7 @@ def summarize(
     """
     result: dict[str, float] = {
         "sharpe_ratio":         sharpe_ratio(portfolio_returns, risk_free_annual),
+        "sharpe_se":            sharpe_standard_error(portfolio_returns, risk_free_annual),
         "max_drawdown":         max_drawdown(portfolio_returns),
         "annualized_return":    annualized_return(portfolio_returns),
         "annualized_volatility": annualized_volatility(portfolio_returns),
@@ -232,7 +272,8 @@ def summarize(
 
     if predicted_scores is not None and realized_returns is not None:
         ic = ic_series(predicted_scores, realized_returns)
-        result["mean_ic"] = mean_ic(ic)
-        result["ic_ir"]   = ic_ir(ic)
+        result["mean_ic"]   = mean_ic(ic)
+        result["ic_t_stat"] = t_stat(ic)
+        result["ic_ir"]     = ic_ir(ic)
 
     return result

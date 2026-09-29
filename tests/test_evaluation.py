@@ -26,12 +26,15 @@ from src.evaluation import (
     annualized_volatility,
     build_realized_returns,
     cumulative_returns,
+    drawdown_series,
     ic_ir,
     ic_series,
     max_drawdown,
     mean_ic,
     sharpe_ratio,
+    sharpe_standard_error,
     summarize,
+    t_stat,
 )
 
 # ---------------------------------------------------------------------------
@@ -76,6 +79,54 @@ class TestSharpeRatio:
 
 
 # ---------------------------------------------------------------------------
+# sharpe_standard_error
+# ---------------------------------------------------------------------------
+
+class TestSharpeStandardError:
+    def test_formula_matches_manual(self):
+        """Lo (2002): SE = √((1 + SR_m² / 2) / n) × √12, SR_m the monthly Sharpe."""
+        returns = pd.Series([0.02, 0.01, 0.03, 0.00, -0.01, 0.02] * 4)
+        sr_m    = sharpe_ratio(returns) / np.sqrt(12)
+        expected = np.sqrt((1 + sr_m ** 2 / 2) / len(returns)) * np.sqrt(12)
+        assert sharpe_standard_error(returns) == pytest.approx(expected, rel=1e-9)
+
+    def test_zero_sharpe_gives_sqrt_12_over_n(self):
+        """At SR = 0 the formula reduces to √(12 / n)."""
+        rf_m    = RISK_FREE_ANNUAL / 12
+        returns = pd.Series([rf_m + 0.01, rf_m - 0.01] * 24)   # excess mean exactly 0
+        assert sharpe_standard_error(returns) == pytest.approx(np.sqrt(12 / 48), rel=1e-9)
+
+    def test_shrinks_with_more_data(self):
+        short = pd.Series([0.02, -0.01, 0.03, 0.00] * 6)
+        long  = pd.Series([0.02, -0.01, 0.03, 0.00] * 24)
+        assert sharpe_standard_error(long) < sharpe_standard_error(short)
+
+
+# ---------------------------------------------------------------------------
+# t_stat
+# ---------------------------------------------------------------------------
+
+class TestTStat:
+    def test_formula_matches_manual(self):
+        """[1, 2, 3, 4]: mean 2.5, sample std √(5/3), n 4 → t = 2.5 / (√(5/3) / 2)."""
+        expected = 2.5 / (np.sqrt(5 / 3) / 2)
+        assert t_stat(pd.Series([1.0, 2.0, 3.0, 4.0])) == pytest.approx(expected, rel=1e-9)
+
+    def test_zero_mean_gives_zero(self):
+        assert t_stat(pd.Series([-1.0, 1.0, -2.0, 2.0])) == pytest.approx(0.0, abs=1e-12)
+
+    def test_ignores_nan(self):
+        with_nan = pd.Series([1.0, np.nan, 2.0, 3.0, 4.0])
+        assert t_stat(with_nan) == pytest.approx(t_stat(with_nan.dropna()), rel=1e-12)
+
+    def test_constant_series_is_nan(self):
+        assert np.isnan(t_stat(pd.Series([0.01] * 10)))
+
+    def test_single_value_is_nan(self):
+        assert np.isnan(t_stat(pd.Series([0.05])))
+
+
+# ---------------------------------------------------------------------------
 # max_drawdown
 # ---------------------------------------------------------------------------
 
@@ -109,6 +160,11 @@ class TestMaxDrawdown:
     def test_returns_negative_or_zero(self):
         returns = pd.Series([0.1, -0.3, 0.1])
         assert max_drawdown(returns) < 0
+
+    def test_drawdown_series_by_hand(self):
+        """Wealth 1.10, 0.55, 1.21 → peaks 1.10, 1.10, 1.21 → drawdown 0, −0.5, 0."""
+        dd = drawdown_series(pd.Series([0.10, -0.50, 1.20]))
+        assert list(dd.round(12)) == [0.0, -0.5, 0.0]
 
     def test_single_positive_return(self):
         assert max_drawdown(pd.Series([0.05])) == pytest.approx(0.0, abs=1e-10)
