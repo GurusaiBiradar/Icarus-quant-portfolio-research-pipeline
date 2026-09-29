@@ -25,8 +25,11 @@ import pandas as pd
 import pytest
 
 from src.alpha_model import RankAverageModel, XGBoostAlphaModel
-from src.backtest_loop import generate_rebalance_dates, run_backtest
-
+from src.backtest_loop import (
+    generate_rebalance_dates,
+    run_backtest,
+    run_equal_weight_benchmark,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -198,3 +201,61 @@ class TestRunBacktestEdgeCases:
             close, RankAverageModel(), factor_registry=custom
         )
         assert len(result["weights"]) > 0
+
+    @pytest.mark.parametrize("model_cls", [RankAverageModel, XGBoostAlphaModel])
+    def test_late_listed_ticker_gets_zero_weight_until_scored(self, model_cls):
+        """
+        A stock listed 2 years into the data has no momentum score for its
+        first 12 months, so it must hold 0 weight then — and its missing
+        price history must not break the covariance for everyone else.
+        XGBoost can predict from NaN features, so it is checked explicitly.
+        """
+        close = _make_close()
+        listing = close.index[0] + pd.DateOffset(years=2)
+        close.loc[close.index < listing, "T00"] = np.nan
+
+        result  = run_backtest(close, model_cls())
+        weights = result["weights"]
+        unscored = weights.index < listing + pd.DateOffset(months=12)
+
+        assert (weights.loc[unscored, "T00"] == 0.0).all()
+        assert (weights.sum(axis=1) - 1.0).abs().max() < 1e-3
+        assert not result["portfolio_returns"].isna().any()
+
+
+# ---------------------------------------------------------------------------
+# run_equal_weight_benchmark
+# ---------------------------------------------------------------------------
+
+class TestEqualWeightBenchmark:
+    def test_aligned_with_backtest_periods(self):
+        """Benchmark must cover exactly the same periods as the strategy."""
+        close     = _make_close()
+        strategy  = run_backtest(close, RankAverageModel())["portfolio_returns"]
+        benchmark = run_equal_weight_benchmark(close)
+        assert list(benchmark.index) == list(strategy.index)
+
+    def test_equals_mean_of_stock_returns(self):
+        """1/N portfolio return = cross-sectional average of stock returns."""
+        close     = _make_close()
+        benchmark = run_equal_weight_benchmark(close)
+        rebal     = generate_rebalance_dates(close)
+        t_now     = benchmark.index[0]
+        t_next    = rebal[rebal.index(t_now) + 1]
+        expected  = (close.loc[t_next] / close.loc[t_now] - 1).mean()
+        assert benchmark.iloc[0] == pytest.approx(expected)
+
+    def test_skips_unpriced_tickers(self):
+        """Stocks not yet trading at T are excluded, not counted as 0% return."""
+        close = _make_close()
+        close.loc[:, "T00"] = np.nan
+        benchmark = run_equal_weight_benchmark(close)
+        rebal     = generate_rebalance_dates(close)
+        t_now     = benchmark.index[0]
+        t_next    = rebal[rebal.index(t_now) + 1]
+        expected  = (close.loc[t_next] / close.loc[t_now] - 1).drop("T00").mean()
+        assert benchmark.iloc[0] == pytest.approx(expected)
+
+    def test_raises_if_too_little_data(self):
+        with pytest.raises(ValueError, match="burn-in"):
+            run_equal_weight_benchmark(_make_close(n_years=1))

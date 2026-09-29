@@ -4,9 +4,17 @@ Tests for src/universe.py
 All tests use synthetic data — no network calls, no yfinance dependency.
 """
 
-import pandas as pd
+import urllib.request
 
-from src.universe import UniverseConfig, apply_universe_filters
+import pandas as pd
+import pytest
+
+from src.universe import (
+    _FALLBACK_TICKERS,
+    UniverseConfig,
+    apply_universe_filters,
+    get_sp500_tickers,
+)
 
 
 def _make_price_long(
@@ -91,3 +99,15 @@ class TestApplyUniverseFilters:
         for col in ("ticker", "avg_price", "avg_dollar_volume", "n_days",
                     "pass_price", "pass_adv", "pass_history", "pass_all"):
             assert col in report.columns
+
+
+class TestGetSp500Tickers:
+    def test_fallback_warns_and_is_sorted(self, monkeypatch):
+        """A failed scrape must be loud, not silent — the fallback is a biased universe."""
+        def _offline(*args, **kwargs):
+            raise OSError("network unreachable")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _offline)
+        with pytest.warns(UserWarning, match="falling back"):
+            tickers = get_sp500_tickers()
+        assert tickers == sorted(_FALLBACK_TICKERS)

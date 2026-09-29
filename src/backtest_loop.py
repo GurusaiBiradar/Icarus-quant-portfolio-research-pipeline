@@ -10,9 +10,13 @@ and optimizer (Stage 5) into a chronologically valid backtest:
     3. Fit the alpha model on all observable (factor, return) training pairs
        up to T — no-op for RankAverageModel, retrains XGBoost on growing data.
     4. Predict alpha scores for the cross-section at T.
-    5. Estimate the Ledoit-Wolf covariance from log returns up to T.
+    5. Estimate the Ledoit-Wolf covariance from log returns up to T, then
+       convert scores to expected returns (alpha = IC × σ × z).
     6. Solve the mean-variance QP for portfolio weights.
     7. Compute the simple portfolio return for the period [T, T_next].
+
+run_equal_weight_benchmark() holds every stock at 1/N over the same periods —
+the naive portfolio any stock-selection model has to beat.
 
 Expanding vs rolling window:
   This implementation uses a growing training set. Rolling window (fixed
@@ -30,9 +34,16 @@ Lookahead-bias guarantees:
 
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 
-from src.alpha_model import AlphaModel, build_training_dataset, get_factor_cross_section
+from src.alpha_model import (
+    DEFAULT_IC,
+    AlphaModel,
+    build_training_dataset,
+    get_factor_cross_section,
+    scores_to_alpha,
+)
 from src.factors import FACTOR_REGISTRY, FactorSpec, compute_factors
 from src.optimizer import optimize
 from src.risk_model import check_psd, compute_log_returns, ledoit_wolf_cov
@@ -50,6 +61,58 @@ def generate_rebalance_dates(close_wide: pd.DataFrame) -> list[pd.Timestamp]:
     return dates.groupby(dates.dt.to_period("M")).last().tolist()
 
 
+def _active_rebalance_dates(
+    close_wide: pd.DataFrame,
+    burn_in_months: int,
+) -> list[pd.Timestamp]:
+    """Rebalance dates after the burn-in. Raises if fewer than 2 remain."""
+    cutoff = close_wide.index[0] + pd.DateOffset(months=burn_in_months)
+    active = [d for d in generate_rebalance_dates(close_wide) if d >= cutoff]
+    if len(active) < 2:
+        raise ValueError(
+            f"Fewer than 2 rebalance periods after the {burn_in_months}-month "
+            "burn-in.  Extend the data window or reduce burn_in_months."
+        )
+    return active
+
+
+def _period_return(
+    close_wide: pd.DataFrame,
+    weights: pd.Series,
+    t_now: pd.Timestamp,
+    t_next: pd.Timestamp,
+) -> float:
+    """Simple return of *weights* held from t_now to t_next."""
+    price_now  = close_wide.loc[close_wide.index <= t_now].iloc[-1]
+    price_next = close_wide.loc[close_wide.index <= t_next].iloc[-1]
+    return float((weights * (price_next / price_now - 1)).sum())
+
+
+def run_equal_weight_benchmark(
+    close_wide: pd.DataFrame,
+    burn_in_months: int = 13,
+) -> pd.Series:
+    """
+    1/N benchmark: every stock with a price at T gets equal weight, rebalanced
+    on the same dates as run_backtest(). Uses no signal and no risk model, so
+    it isolates whether the model's stock selection adds anything.
+
+    Returns:
+        Series (date) of simple period returns, aligned with run_backtest()'s
+        "portfolio_returns" for the same burn_in_months.
+    """
+    active = _active_rebalance_dates(close_wide, burn_in_months)
+    records: dict[pd.Timestamp, float] = {}
+    for t_now, t_next in zip(active[:-1], active[1:]):
+        priced = close_wide.loc[close_wide.index <= t_now].iloc[-1].dropna().index
+        w = pd.Series(1.0 / len(priced), index=priced)
+        records[t_now] = _period_return(close_wide, w, t_now, t_next)
+
+    returns = pd.Series(records, name="portfolio_return")
+    returns.index.name = "date"
+    return returns
+
+
 def run_backtest(
     close_wide: pd.DataFrame,
     model: AlphaModel,
@@ -57,6 +120,7 @@ def run_backtest(
     burn_in_months: int = 13,
     risk_aversion: float = 1.0,
     max_weight: float = 0.10,
+    alpha_ic: float = DEFAULT_IC,
     capture_scores: bool = False,
 ) -> dict[str, pd.DataFrame | pd.Series]:
     """
@@ -73,10 +137,13 @@ def run_backtest(
         risk_aversion:   Passed to optimizer.optimize().
         max_weight:      Per-stock weight cap; passed to optimizer.optimize().
                          Feasibility requires n_valid_tickers × max_weight ≥ 1.
+        alpha_ic:        Assumed IC for scores_to_alpha(), which converts raw
+                         model scores into expected returns for the optimizer.
         capture_scores:  If True, also return a "scores" DataFrame
-                         (date × ticker) of the raw alpha scores used at each
-                         rebalance date.  Used by run_pipeline.py for IC
-                         computation and model comparison.
+                         (date × ticker) of the raw model scores at each
+                         rebalance date (before the alpha conversion).  Used
+                         by run_pipeline.py for IC computation and model
+                         comparison.
 
     Returns:
         {
@@ -95,15 +162,8 @@ def run_backtest(
     if factor_registry is None:
         factor_registry = FACTOR_REGISTRY
 
-    all_rebal   = generate_rebalance_dates(close_wide)
-    cutoff      = close_wide.index[0] + pd.DateOffset(months=burn_in_months)
-    active      = [d for d in all_rebal if d >= cutoff]
-
-    if len(active) < 2:
-        raise ValueError(
-            f"Fewer than 2 rebalance periods after the {burn_in_months}-month "
-            "burn-in.  Extend the data window or reduce burn_in_months."
-        )
+    all_rebal = generate_rebalance_dates(close_wide)
+    active    = _active_rebalance_dates(close_wide, burn_in_months)
 
     weights_records: list[pd.Series]               = []
     return_records:  list[tuple[pd.Timestamp, float]] = []
@@ -130,39 +190,37 @@ def run_backtest(
         # ── Step 4: alpha scores ─────────────────────────────────────────────
         cross = get_factor_cross_section(factor_panels, t_now)
         mu    = model.predict_scores(cross)
+        # A stock is scored only if every factor is observable at T. XGBoost
+        # would happily predict from NaN features, so enforce it for all models.
+        mu    = mu.where(pd.DataFrame(cross).notna().all(axis=1))
         if capture_scores:
             scores_records.append(mu.rename(t_now))
 
-        # ── Step 5: risk model ───────────────────────────────────────────────
-        log_rets = compute_log_returns(close_slice)
+        # ── Step 5: risk model + expected returns ───────────────────────────
+        # Only tickers with a score are investable. Estimating the covariance
+        # on just those keeps a recently listed stock (NaN score, short price
+        # history) from truncating everyone else's return window.
+        valid    = mu.dropna().index
+        log_rets = compute_log_returns(close_slice[valid])
         cov      = ledoit_wolf_cov(log_rets)
         check_psd(cov)
-
-        # Align mu and cov to common tickers
-        common  = mu.index.intersection(cov.index)
-        mu_aln  = mu.reindex(common)
-        cov_aln = cov.loc[common, common]
+        vol      = pd.Series(np.sqrt(np.diag(cov)), index=cov.index)
+        alpha    = scores_to_alpha(mu[valid], vol, ic=alpha_ic)
 
         # ── Step 6: optimize ─────────────────────────────────────────────────
         try:
-            w = optimize(mu_aln, cov_aln,
-                         risk_aversion=risk_aversion, max_weight=max_weight)
+            w = optimize(alpha, cov, risk_aversion=risk_aversion, max_weight=max_weight)
         except ValueError:
             # Equal-weight fallback when QP is infeasible (too few valid tickers)
-            valid = mu_aln.dropna()
-            w = pd.Series(1.0 / len(valid), index=valid.index, name="weight")
-            w = w.reindex(mu_aln.index, fill_value=0.0)
+            w = pd.Series(1.0 / len(valid), index=valid, name="weight")
 
-        # Restore full-universe index (tickers absent from cov get weight 0)
+        # Restore full-universe index (tickers without a score get weight 0)
         w = w.reindex(mu.index, fill_value=0.0)
         weights_records.append(w.rename(t_now))
 
         # ── Step 7: portfolio return for [t_now, t_next] ────────────────────
         if i < len(active) - 1:
-            t_next     = active[i + 1]
-            price_now  = close_wide.loc[close_wide.index <= t_now].iloc[-1]
-            price_next = close_wide.loc[close_wide.index <= t_next].iloc[-1]
-            port_ret   = (w * (price_next / price_now - 1)).sum()
+            port_ret = _period_return(close_wide, w, t_now, active[i + 1])
             return_records.append((t_now, port_ret))
 
     weights_df = pd.DataFrame(weights_records).fillna(0.0)

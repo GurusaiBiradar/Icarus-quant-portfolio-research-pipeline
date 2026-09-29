@@ -30,6 +30,10 @@ from typing import Protocol, runtime_checkable
 
 import pandas as pd
 
+# Assumed information coefficient used to convert scores into expected returns.
+# 0.05 is a typical "good but realistic" IC for an equity factor model.
+DEFAULT_IC: float = 0.05
+
 
 # ---------------------------------------------------------------------------
 # AlphaModel protocol — the shared interface every model must implement
@@ -112,6 +116,42 @@ class RankAverageModel:
         combined = pd.DataFrame(ranked).mean(axis=1, skipna=False)
         combined.name = "rank_avg_score"
         return combined
+
+
+# ---------------------------------------------------------------------------
+# Scores → expected returns (Grinold & Kahn)
+# ---------------------------------------------------------------------------
+
+def scores_to_alpha(
+    scores: pd.Series,
+    volatility: pd.Series,
+    ic: float = DEFAULT_IC,
+) -> pd.Series:
+    """
+    Convert raw model scores into expected returns: alpha = IC × σ × z.
+
+    Model scores live on arbitrary scales (percentile ranks in (0, 1] for
+    RankAverageModel, predicted returns for XGBoost). Fed straight into the
+    optimizer, a large-scale score swamps the risk term and a small-scale one
+    is swamped by it, so the risk-aversion parameter means something different
+    for each model. Grinold & Kahn's "alpha = IC × volatility × score" puts
+    every model on the same expected-return scale:
+
+      z  — cross-sectional z-score of the model's scores (mean 0, std 1)
+      σ  — each stock's volatility over the rebalance horizon
+      IC — assumed forecasting skill (how much of σ the signal can predict)
+
+    NaN scores stay NaN. If all valid scores are identical (zero dispersion,
+    no information), every alpha is 0.
+    """
+    std = scores.std()
+    if not std > 0:
+        z = scores * 0.0
+    else:
+        z = (scores - scores.mean()) / std
+    alpha = ic * volatility.reindex(scores.index) * z
+    alpha.name = "alpha"
+    return alpha
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +261,7 @@ class XGBoostAlphaModel:
         )
         self._is_fitted = False
 
-    def fit(self, X: pd.DataFrame, y: pd.Series) -> "XGBoostAlphaModel":
+    def fit(self, X: pd.DataFrame, y: pd.Series) -> XGBoostAlphaModel:
         """Train on (factor scores → forward return) pairs from build_training_dataset()."""
         self._model.fit(X.values, y.values)
         self._is_fitted = True

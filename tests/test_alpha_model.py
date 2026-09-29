@@ -22,8 +22,8 @@ from src.alpha_model import (
     XGBoostAlphaModel,
     build_training_dataset,
     get_factor_cross_section,
+    scores_to_alpha,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -307,3 +307,50 @@ class TestXGBoostAlphaModel:
             scores = model.predict_scores(cross)
             assert isinstance(scores, pd.Series)
             assert len(scores) == len(panels["momentum"].columns)
+
+
+# ---------------------------------------------------------------------------
+# scores_to_alpha
+# ---------------------------------------------------------------------------
+
+class TestScoresToAlpha:
+    SCORES   = pd.Series({"A": 0.2, "B": 0.4, "C": 0.6, "D": 0.8})
+    FLAT_VOL = pd.Series(0.08, index=["A", "B", "C", "D"])
+
+    def test_zero_mean_with_equal_vol(self):
+        alpha = scores_to_alpha(self.SCORES, self.FLAT_VOL, ic=0.05)
+        assert abs(alpha.mean()) < 1e-12
+
+    def test_dispersion_equals_ic_times_vol(self):
+        """z has std 1, so alpha's std is exactly IC × σ when σ is flat."""
+        alpha = scores_to_alpha(self.SCORES, self.FLAT_VOL, ic=0.05)
+        assert alpha.std() == pytest.approx(0.05 * 0.08)
+
+    def test_invariant_to_score_scale(self):
+        """Percentile ranks and predicted returns on different scales give the same alpha."""
+        a = scores_to_alpha(self.SCORES, self.FLAT_VOL)
+        b = scores_to_alpha(self.SCORES * 0.01 - 3.0, self.FLAT_VOL)
+        pd.testing.assert_series_equal(a, b)
+
+    def test_preserves_ranking_with_equal_vol(self):
+        alpha = scores_to_alpha(self.SCORES, self.FLAT_VOL)
+        assert list(alpha.sort_values().index) == ["A", "B", "C", "D"]
+
+    def test_higher_vol_amplifies_alpha(self):
+        """Same z-score, 4× the volatility → 4× the expected return."""
+        vol  = pd.Series({"A": 0.05, "B": 0.05, "C": 0.05, "D": 0.20})
+        flat = pd.Series(0.05, index=["A", "B", "C", "D"])
+        assert scores_to_alpha(self.SCORES, vol)["D"] == pytest.approx(
+            4 * scores_to_alpha(self.SCORES, flat)["D"]
+        )
+
+    def test_nan_score_stays_nan(self):
+        scores = pd.Series({"A": 0.2, "B": np.nan, "C": 0.6, "D": 0.8})
+        alpha  = scores_to_alpha(scores, self.FLAT_VOL)
+        assert np.isnan(alpha["B"])
+        assert alpha.drop("B").notna().all()
+
+    def test_zero_dispersion_gives_zero_alpha(self):
+        scores = pd.Series(0.5, index=["A", "B", "C", "D"])
+        alpha  = scores_to_alpha(scores, self.FLAT_VOL)
+        assert (alpha == 0.0).all()

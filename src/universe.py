@@ -12,10 +12,17 @@ prices, not true point-in-time membership → survivorship bias. Document in REA
 from __future__ import annotations
 
 import random
+import urllib.request
+import warnings
 from dataclasses import dataclass
+from io import StringIO
 
 import pandas as pd
 import yfinance as yf
+
+_SP500_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+# Wikipedia returns 403 Forbidden to requests without a User-Agent header.
+_USER_AGENT = "Mozilla/5.0 (Icarus quant research pipeline)"
 
 # Fallback used when Wikipedia is unreachable.
 _FALLBACK_TICKERS: list[str] = [
@@ -34,15 +41,28 @@ class UniverseConfig:
 
 
 def get_sp500_tickers() -> list[str]:
-    """Scrape current S&P 500 tickers from Wikipedia. Falls back to hardcoded list."""
+    """
+    Scrape current S&P 500 tickers from Wikipedia. Falls back to hardcoded list.
+
+    Returned sorted, so seeded sampling downstream is reproducible regardless
+    of the row order on the Wikipedia page. The fallback warns loudly: it is
+    30 hand-picked mega-caps, a far more biased universe than a random sample.
+    """
     try:
-        tables = pd.read_html("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
+        req = urllib.request.Request(_SP500_URL, headers={"User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            html = resp.read().decode("utf-8")
+        tables = pd.read_html(StringIO(html))
         tickers = tables[0]["Symbol"].tolist()
         # yfinance uses hyphens; Wikipedia uses dots (e.g. BRK.B → BRK-B)
-        tickers = [t.replace(".", "-") for t in tickers]
-        return tickers
-    except Exception:
-        return list(_FALLBACK_TICKERS)
+        return sorted(t.replace(".", "-") for t in tickers)
+    except Exception as exc:
+        warnings.warn(
+            f"S&P 500 scrape failed ({exc!r}); falling back to "
+            f"{len(_FALLBACK_TICKERS)} hardcoded mega-caps. Results will be biased.",
+            stacklevel=2,
+        )
+        return sorted(_FALLBACK_TICKERS)
 
 
 def fetch_price_history(tickers: list[str], period: str = "5y") -> pd.DataFrame:
@@ -61,9 +81,10 @@ def fetch_price_history(tickers: list[str], period: str = "5y") -> pd.DataFrame:
         threads=True,
     )
 
-    # yfinance returns a MultiIndex (field, ticker) when len(tickers) > 1
-    close = raw["Close"]
-    volume = raw["Volume"]
+    # yfinance returns a MultiIndex (field, ticker) when len(tickers) > 1.
+    # .copy() defragments the frame yfinance builds column-by-column.
+    close = raw["Close"].copy()
+    volume = raw["Volume"].copy()
 
     # Melt each wide panel to long format then merge
     close_long = close.reset_index().melt(id_vars="Date", var_name="ticker", value_name="close")
