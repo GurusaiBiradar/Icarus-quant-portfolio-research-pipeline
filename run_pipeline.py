@@ -1,42 +1,47 @@
 """
-Full pipeline runner — downloads price data, runs both backtests, and saves
-all precomputed Parquet outputs to data/ for the Streamlit dashboard.
+Full pipeline runner — downloads price data, runs both backtests and the
+equal-weight benchmark, and writes the outputs the Streamlit dashboard reads:
+
+    data/     downloaded + cleaned prices (gitignored, regenerable)
+    results/  weights, returns, scores, IC, metrics.csv, universe.csv (committed)
 
 Usage:
     conda activate icarus
-    python run_pipeline.py
+    python run_pipeline.py             # reuse cached prices if present
+    python run_pipeline.py --refresh   # re-download prices and rebuild the universe
 
-Close data is cached after the first run.  Set FORCE_REFRESH = True below to
-re-download.  Re-running without FORCE_REFRESH skips the ~1-minute download.
+Close data is cached after the first run, so re-running skips the download.
 """
 
 from __future__ import annotations
 
+import argparse
 import time
 from pathlib import Path
 
 import pandas as pd
 
 from src.alpha_model import RankAverageModel, XGBoostAlphaModel
-from src.backtest_loop import generate_rebalance_dates, run_backtest
+from src.backtest_loop import generate_rebalance_dates, run_backtest, run_equal_weight_benchmark
 from src.data_pipeline import build_pipeline, load_processed_panel
-from src.evaluation import build_realized_returns, ic_series, summarize
+from src.evaluation import build_realized_returns, ic_ir, ic_series, sharpe_ratio, summarize
 from src.universe import UniverseConfig, build_universe
 
-DATA_DIR = Path("data")
+ROOT = Path(__file__).parent
+DATA_DIR = ROOT / "data"          # downloaded prices — large, regenerable, gitignored
+RESULTS_DIR = ROOT / "results"    # backtest outputs — small, committed, read by app.py
 DATA_DIR.mkdir(exist_ok=True)
-
-FORCE_REFRESH = False   # set True to re-download price data
+RESULTS_DIR.mkdir(exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _load_or_build_close() -> pd.DataFrame:
+def _load_or_build_close(refresh: bool) -> pd.DataFrame:
     """Return the close panel, downloading via yfinance if not cached."""
     cache = DATA_DIR / "processed_close.parquet"
-    if cache.exists() and not FORCE_REFRESH:
+    if cache.exists() and not refresh:
         print("  Loading cached close panel from data/processed_close.parquet")
         return load_processed_panel("close")
 
@@ -47,8 +52,12 @@ def _load_or_build_close() -> pd.DataFrame:
         min_history_days=756,
         lookback_window=1260,
     )
-    _, price_long, filter_report = build_universe(n_sample=50, config=cfg, period="5y")
-    filter_report.to_parquet(DATA_DIR / "filter_report.parquet", index=False)
+    universe, price_long, filter_report = build_universe(n_sample=50, config=cfg, period="5y")
+    # Every candidate's filter stats, plus which ones were sampled into the universe
+    filter_report["selected"] = filter_report["ticker"].isin(universe)
+    filter_report.sort_values("ticker").to_csv(
+        RESULTS_DIR / "universe.csv", index=False, float_format="%.2f"
+    )
 
     panels = build_pipeline(price_long)   # also writes raw + processed Parquet
     print(f"  Universe: {panels['close'].shape[1]} tickers × "
@@ -68,15 +77,15 @@ def _run_model(close_wide: pd.DataFrame, model, label: str) -> dict:
     )
     elapsed = time.time() - t0
     n = len(result["portfolio_returns"])
-    sr = result["portfolio_returns"].mean() / result["portfolio_returns"].std() * 12 ** 0.5
-    print(f"    {n} periods  |  annualised Sharpe ≈ {sr:.2f}  |  {elapsed:.0f}s")
+    sr = sharpe_ratio(result["portfolio_returns"])
+    print(f"    {n} periods  |  annualised Sharpe = {sr:.2f}  |  {elapsed:.0f}s")
 
-    result["weights"].to_parquet(DATA_DIR / f"backtest_weights_{label}.parquet")
+    result["weights"].to_parquet(RESULTS_DIR / f"backtest_weights_{label}.parquet")
     result["portfolio_returns"].to_frame().to_parquet(
-        DATA_DIR / f"portfolio_returns_{label}.parquet"
+        RESULTS_DIR / f"portfolio_returns_{label}.parquet"
     )
     if "scores" in result:
-        result["scores"].to_parquet(DATA_DIR / f"backtest_scores_{label}.parquet")
+        result["scores"].to_parquet(RESULTS_DIR / f"backtest_scores_{label}.parquet")
     return result
 
 
@@ -85,11 +94,18 @@ def _run_model(close_wide: pd.DataFrame, model, label: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the Icarus research pipeline.")
+    parser.add_argument(
+        "--refresh", action="store_true",
+        help="re-download prices and rebuild the universe instead of using the cache",
+    )
+    args = parser.parse_args()
+
     print("\n=== Icarus pipeline ===\n")
 
     # ── Stage 1: universe + data ─────────────────────────────────────────────
     print("[1/4] Universe & data")
-    close_wide = _load_or_build_close()
+    close_wide = _load_or_build_close(refresh=args.refresh)
 
     # ── Stage 2: realized returns (for IC) ───────────────────────────────────
     print("[2/4] Realized returns")
@@ -105,6 +121,11 @@ def main() -> None:
         "xgb":  _run_model(close_wide, XGBoostAlphaModel(),  "xgb"),
     }
 
+    ew_returns = run_equal_weight_benchmark(close_wide, burn_in_months=13)
+    ew_returns.to_frame().to_parquet(RESULTS_DIR / "portfolio_returns_ew.parquet")
+    print(f"  Equal-weight benchmark: {len(ew_returns)} periods  |  "
+          f"annualised Sharpe = {sharpe_ratio(ew_returns):.2f}")
+
     # ── Stage 4: IC + summary metrics ────────────────────────────────────────
     print("[4/4] IC & metrics")
     metrics_rows: dict[str, dict] = {}
@@ -119,9 +140,8 @@ def main() -> None:
             common = scores.index.intersection(realized.index)
             if len(common) > 0:
                 ic = ic_series(scores.loc[common], realized.loc[common])
-                ic.to_frame().to_parquet(DATA_DIR / f"ic_{label}.parquet")
-                print(f"  [{label}] mean IC = {ic.mean():.4f}  |  "
-                      f"IC IR = {ic.mean() / ic.std() * 12 ** 0.5:.2f}")
+                ic.to_frame().to_parquet(RESULTS_DIR / f"ic_{label}.parquet")
+                print(f"  [{label}] mean IC = {ic.mean():.4f}  |  IC IR = {ic_ir(ic):.2f}")
 
         metrics_rows[label] = summarize(
             port_ret,
@@ -129,9 +149,12 @@ def main() -> None:
             realized.loc[common] if ic is not None else None,
         )
 
+    # Benchmark has no scores, so no IC — those columns stay NaN
+    metrics_rows["ew"] = summarize(ew_returns)
+
     metrics_df = pd.DataFrame(metrics_rows).T
     metrics_df.index.name = "model"
-    metrics_df.to_parquet(DATA_DIR / "metrics.parquet")
+    metrics_df.to_csv(RESULTS_DIR / "metrics.csv", float_format="%.4f")
 
     # ── XGBoost decision ─────────────────────────────────────────────────────
     if "mean_ic" in metrics_df.columns:

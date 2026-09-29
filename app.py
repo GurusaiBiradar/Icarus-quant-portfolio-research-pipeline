@@ -1,7 +1,7 @@
 """
 Streamlit dashboard for the Icarus quant portfolio research pipeline.
 
-Reads precomputed Parquet files from data/ — no live API calls, no model
+Reads precomputed Parquet files from results/ — no live API calls, no model
 training.  Run `python run_pipeline.py` first to generate the data files.
 
 Launch:
@@ -27,7 +27,7 @@ from src.evaluation import (
     sharpe_ratio,
 )
 
-DATA_DIR = Path("data")
+DATA_DIR = Path(__file__).parent / "results"
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -63,7 +63,7 @@ def _load_series(filename: str, col: str) -> pd.Series | None:
 # Guard: require at least the rank-average results
 if not (DATA_DIR / "portfolio_returns_rank.parquet").exists():
     st.warning(
-        "⚠️  No precomputed data found in `data/`.  "
+        "⚠️  No precomputed results found in `results/`.  "
         "Run `python run_pipeline.py` first, then reload this page."
     )
     st.stop()

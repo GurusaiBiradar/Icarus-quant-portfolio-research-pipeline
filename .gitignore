@@ -1,13 +1,25 @@
+# Downloaded prices — large and regenerable with `python run_pipeline.py --refresh`.
+# Backtest outputs live in results/ and ARE committed (the dashboard reads them).
 data/
+
+# Private working notes
 CLAUDE.md
-ProjectIcarusBrief.md
+
+# Python
 __pycache__/
 *.pyc
 *.pyo
-.env
 *.egg-info/
 dist/
 build/
+.env
+
+# Tooling
 .pytest_cache/
 .ruff_cache/
+.vscode/
+.idea/
+
+# OS
 .DS_Store
+Thumbs.db

@@ -1,0 +1,4 @@
+model,sharpe_ratio,max_drawdown,annualized_return,annualized_volatility,n_periods,mean_ic,ic_ir
+rank,1.1869,-0.0684,0.1862,0.1355,47.0000,0.0010,0.0174
+xgb,0.6875,-0.0867,0.1078,0.1329,47.0000,-0.0337,-0.7669
+ew,0.9903,-0.1002,0.1562,0.1363,47.0000,,

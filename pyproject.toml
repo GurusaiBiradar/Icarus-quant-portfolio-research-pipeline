@@ -1,7 +1,10 @@
 [project]
 name = "icarus"
-version = "0.1.0"
-description = "End-to-end quantitative portfolio research pipeline"
+version = "1.0.0"
+description = "End-to-end quantitative equity research pipeline: factors, ML alpha, risk model, optimizer, walk-forward backtest"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Gurusai Biradar" }]
 requires-python = ">=3.11"
 
 [tool.pytest.ini_options]
