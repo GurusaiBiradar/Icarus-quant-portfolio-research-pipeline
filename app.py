@@ -62,9 +62,22 @@ Y_AXIS_WIDTH  = 56    # px reserved for y-axis labels, identical on stacked line
 # Data
 # ---------------------------------------------------------------------------
 
+def results_fingerprint() -> tuple:
+    """Name, size and modification time of every file in results/."""
+    return tuple(sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns)
+                        for p in RESULTS_DIR.glob("*") if p.is_file()))
+
+
 @st.cache_data
-def load_results() -> dict | None:
-    """Load every precomputed output, or None if the pipeline hasn't run."""
+def load_results(fingerprint: tuple) -> dict | None:
+    """
+    Load every precomputed output, or None if the pipeline hasn't run.
+
+    *fingerprint* (from results_fingerprint()) is only there to key the
+    cache: Streamlit caches on the function's arguments and code, not on the
+    files it reads, so without it a long-running server keeps serving stale
+    results after they are regenerated or pulled.
+    """
     if not (RESULTS_DIR / "portfolio_returns_rank.parquet").exists():
         return None
 
@@ -339,7 +352,7 @@ digraph {
 
 st.set_page_config(page_title="Icarus · Quant Research Pipeline", page_icon="📈", layout="wide")
 
-data = load_results()
+data = load_results(results_fingerprint())
 if data is None:
     st.warning("No precomputed results found in `results/`. "
                "Run `python run_pipeline.py` first, then reload this page.")
